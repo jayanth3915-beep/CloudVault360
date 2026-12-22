@@ -1,0 +1,271 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id                String                   @id @default(cuid())
+  fullName          String
+  email             String                   @unique
+  passwordHash      String?
+  role              String                   @default("Owner")
+  workspaceName     String                   @default("Personal Vault")
+  plan              String                   @default("Personal")
+  storageQuotaBytes BigInt                   @default(26843545600) // 25 GB
+  emailVerified     Boolean                  @default(false)
+  twoFactorEnabled  Boolean                  @default(false)
+  googleSub         String?                  @unique
+  avatarInitials    String                   @default("CV")
+  createdAt         DateTime                 @default(now())
+  updatedAt         DateTime                 @updatedAt
+
+  settings          UserSettings?
+  storageUsage      StorageUsage?
+  files             FileRecord[]
+  backups           Backup[]
+  backupJobs        BackupJob[]
+  recoveryLogs      RecoveryLog[]
+  notifications     Notification[]
+  connectedServices ConnectedServiceConfig[]
+  autoBackupJobs    AutoBackupJob[]
+
+  @@map("users")
+}
+
+model UserSettings {
+  id                   String   @id @default(cuid())
+  userId               String   @unique
+  backupCompleted      Boolean  @default(true)
+  backupFailed         Boolean  @default(true)
+  weeklyDigest         Boolean  @default(true)
+  storageThreshold     Boolean  @default(true)
+  securityAlerts       Boolean  @default(true)
+  compressionEnabled   Boolean  @default(true)
+  deduplicationEnabled Boolean  @default(true)
+  encryptionAtRest     String   @default("AES-256-GCM (planned for S3)")
+  retentionDays        Int      @default(90)
+  versionLimit         Int      @default(30)
+  autoTrashPurgeDays   Int      @default(30)
+  theme                String   @default("light")
+  updatedAt            DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("user_settings")
+}
+
+model StorageUsage {
+  id            String   @id @default(cuid())
+  userId        String   @unique
+  usedBytes     BigInt   @default(0)
+  trashBytes    BigInt   @default(0)
+  totalFiles    Int      @default(0)
+  totalFolders  Int      @default(0)
+  backedUpFiles Int      @default(0)
+  pendingFiles  Int      @default(0)
+  failedFiles   Int      @default(0)
+  updatedAt     DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("storage_usage")
+}
+
+model FileRecord {
+  id             String        @id @default(cuid())
+  userId         String
+  parentId       String?
+  name           String
+  category       String        // folder | document | pdf | spreadsheet | image | archive | code | audio
+  mimeType       String        @default("application/octet-stream")
+  sizeBytes      BigInt        @default(0)
+  checksum       String
+  storageKey      String?       // Relative key inside StorageAdapter or S3 object key
+  storageProvider String        @default("local") // s3 | local
+  s3Bucket        String?
+  s3ObjectKey     String?
+  s3VersionId     String?
+  s3BackupStatus  String        @default("pending") // pending | processing | completed | failed
+  s3BackupAt      DateTime?
+  s3ErrorMessage  String?
+  dynamoSynced    Boolean       @default(false)
+  description     String?
+  backupStatus   String        @default("pending") // backed_up | syncing | pending | failed
+  lastBackedUpAt DateTime?
+  isStarred      Boolean       @default(false)
+  isDeleted      Boolean       @default(false)
+  deletedAt      DateTime?
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  user     User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  parent   FileRecord?     @relation("FolderHierarchy", fields: [parentId], references: [id], onDelete: SetNull)
+  children FileRecord[]    @relation("FolderHierarchy")
+  versions FileVersion[]
+  autoBackupJobs AutoBackupJob[]
+
+  @@index([userId, parentId, isDeleted])
+  @@index([userId, isDeleted])
+  @@map("files")
+}
+
+model FileVersion {
+  id            String   @id @default(cuid())
+  fileId        String
+  backupId      String?
+  versionNumber Int
+  sizeBytes     BigInt
+  checksum      String
+  storageKey    String   // Actual backup/versioned copy path inside StorageAdapter
+  note          String   @default("Snapshot version")
+  authorName    String
+  createdAt     DateTime @default(now())
+
+  file   FileRecord @relation(fields: [fileId], references: [id], onDelete: Cascade)
+  backup Backup?    @relation(fields: [backupId], references: [id], onDelete: SetNull)
+
+  @@unique([fileId, versionNumber])
+  @@index([backupId])
+  @@map("file_versions")
+}
+
+model Backup {
+  id                String        @id @default(cuid())
+  userId            String
+  name              String
+  snapshotCode      String
+  type              String        @default("manual") // manual | automated | incremental
+  status            String        @default("in_progress") // completed | in_progress | failed | scheduled
+  startedAt         DateTime      @default(now())
+  completedAt       DateTime?
+  durationSec       Int           @default(0)
+  fileCount         Int           @default(0)
+  sizeBytes         BigInt        @default(0)
+  integrityVerified Boolean       @default(false)
+  checksum          String        @default("pending")
+  targetLocation    String        @default("Local Storage Adapter")
+  errorMessage      String?
+  includedPaths     Json          @default("[]")
+  createdAt         DateTime      @default(now())
+
+  user         User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  versions     FileVersion[]
+  recoveryLogs RecoveryLog[]
+
+  @@index([userId, createdAt])
+  @@map("backups")
+}
+
+model BackupJob {
+  id            String    @id @default(cuid())
+  userId        String
+  label         String
+  frequency     String    @default("daily") // hourly | daily | weekly | monthly
+  timeOfDay     String    @default("02:00")
+  retentionDays Int       @default(90)
+  enabled       Boolean   @default(true)
+  includePaths  Json      @default("[\"/\"]")
+  nextRunAt     DateTime
+  lastRunAt     DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, enabled])
+  @@map("backup_jobs")
+}
+
+model RecoveryLog {
+  id            String   @id @default(cuid())
+  userId        String
+  backupId      String?
+  snapshotCode  String
+  targetName    String
+  targetType    String   // file | folder | snapshot
+  versionNumber Int?
+  restoredAt    DateTime @default(now())
+  status        String   @default("completed") // completed | failed
+  bytesRestored BigInt   @default(0)
+  destination   String
+
+  user   User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  backup Backup? @relation(fields: [backupId], references: [id], onDelete: SetNull)
+
+  @@index([userId, restoredAt])
+  @@map("recovery_logs")
+}
+
+model Notification {
+  id          String   @id @default(cuid())
+  userId      String
+  title       String
+  message     String
+  type        String   @default("info") // success | warning | error | info
+  read        Boolean  @default(false)
+  actionHref  String?
+  actionLabel String?
+  createdAt   DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, read, createdAt])
+  @@map("notifications")
+}
+
+model ConnectedServiceConfig {
+  id                    String    @id @default(cuid())
+  userId                String
+  serviceId             String    // google_drive | onedrive | github
+  name                  String
+  provider              String
+  description           String
+  status                String    @default("not_configured") // not_configured | connected | disconnected | error
+  accountLabel          String?
+  encryptedAccessToken  String?   // AES-256-GCM encrypted (never returned to frontend)
+  encryptedRefreshToken String?   // AES-256-GCM encrypted (never returned to frontend)
+  tokenExpiresAt        DateTime?
+  driveFolderId         String?   // Cached Google Drive folder ID for "CloudVault 360 Backups"
+  lastSyncAt            DateTime?
+  autoBackupEnabled     Boolean   @default(false)
+  scopes                Json      @default("[]")
+  updatedAt             DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, serviceId])
+  @@map("connected_service_configs")
+}
+
+model AutoBackupJob {
+  id               String    @id @default(cuid())
+  userId           String
+  fileId           String
+  originalFilename String?
+  provider         String    @default("google_drive")
+  cloudFileId      String?   // Google Drive file ID once created (enables idempotent updates)
+  cloudFolderId    String?   // Google Drive folder ID for "CloudVault 360 Backups"
+  status           String    @default("pending") // pending | processing | completed | failed | retrying
+  retryCount       Int       @default(0)
+  maxRetries       Int       @default(5)
+  nextRunAt        DateTime  @default(now())
+  lastBackupAt     DateTime?
+  backupSizeBytes  BigInt?   // Verified file size confirmed by Google Drive
+  errorMessage     String?
+  backupLocation   String    @default("CloudVault 360 Backups")
+  idempotencyKey   String    @unique
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  user User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  file FileRecord @relation(fields: [fileId], references: [id], onDelete: Cascade)
+
+  @@index([status, nextRunAt])
+  @@index([userId, status])
+  @@index([fileId])
+  @@map("auto_backup_jobs")
+}
